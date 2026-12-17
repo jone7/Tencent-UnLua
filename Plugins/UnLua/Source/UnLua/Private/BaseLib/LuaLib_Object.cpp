@@ -235,29 +235,13 @@ int32 UObject_Delete(lua_State* L)
     if (NumParams != 1)
         return luaL_error(L, "invalid parameters");
 
-    bool bTwoLvlPtr = false;
-    bool bClassMetatable = false;
-    void* Userdata = GetUserdata(L, 1, &bTwoLvlPtr, &bClassMetatable);
-    if (!Userdata)
-        return 0;
-
-    if (bClassMetatable)
-        return 0;
-
-    if (!bTwoLvlPtr)
-        return 0;
-
-    UObject* Object = (UObject*)*(void**)Userdata;
-    if (UnLua::LowLevel::IsReleasedPtr(Object))
-        return 0;
-
-    const bool bValid = UnLua::IsUObjectValid(Object) && IsValid(Object) && !Object->IsUnreachable();
-    if (!bValid)
+    // Lua may finalize a wrapper after UE has destroyed or reused its address.
+    // Resolve the original index/serial first. Do not probe the old address.
+    if (UObject* Live = GetLiveUObjectForGC(L, 1))
     {
-        return 0;
+        if (auto* Env = UnLua::FLuaEnv::FindEnv(L))
+            Env->GetObjectRegistry()->NotifyUObjectLuaGC(Live, lua_touserdata(L, 1));
     }
-
-    UnLua::FLuaEnv::FindEnvChecked(L).GetObjectRegistry()->NotifyUObjectLuaGC(Object);
     return 0;
 }
 

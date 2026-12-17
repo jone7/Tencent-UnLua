@@ -75,8 +75,14 @@ namespace UnLua
         Unbind(Object);
     }
 
-    void FObjectRegistry::NotifyUObjectLuaGC(UObject* Object)
+    void FObjectRegistry::NotifyUObjectLuaGC(UObject* Object, const void* Wrapper)
     {
+        // A weak value can disappear and be pushed again before its old __gc runs.
+        // Only the wrapper that still owns this registration may release it.
+        const FObjectRef* Entry = ObjectRefs.Find(Object);
+        if (!Wrapper || !Entry || Entry->Wrapper != Wrapper || Entry->LuaRef != LUA_NOREF)
+            return;
+        ObjectRefs.Remove(Object);
         Env->AutoObjectReference.Remove(Object);
     }
 
@@ -105,7 +111,8 @@ namespace UnLua
             lua_pushlightuserdata(L, Object);
             lua_pushvalue(L, -2);
             lua_rawset(L, -4);
-            ObjectRefs.Add(Object, LUA_NOREF);
+            if (const void* Wrapper = lua_touserdata(L, -1))
+                ObjectRefs.Add(Object, FObjectRef{LUA_NOREF, Wrapper});
         }
         lua_remove(L, -2);
     }
@@ -114,8 +121,8 @@ namespace UnLua
     {
         if (const auto Exists = ObjectRefs.Find(Object))
         {
-            if (*Exists != LUA_NOREF)
-                return *Exists;
+            if (Exists->LuaRef != LUA_NOREF)
+                return Exists->LuaRef;
         }
 
         const auto L = Env->GetMainState();
@@ -126,6 +133,7 @@ namespace UnLua
         lua_pushlightuserdata(L, Object);
         lua_newtable(L); // create a Lua table ('INSTANCE')
         PushObjectCore(L, Object); // push UObject ('RAW_UOBJECT')
+        const void* Wrapper = lua_touserdata(L, -1);
         lua_pushstring(L, "Object");
         lua_pushvalue(L, -2);
         lua_rawset(L, -4); // INSTANCE.Object = RAW_UOBJECT
@@ -153,7 +161,7 @@ namespace UnLua
 
         lua_pushvalue(L, -1);
         const auto Ret = luaL_ref(L, LUA_REGISTRYINDEX);
-        ObjectRefs.Add(Object, Ret);
+        ObjectRefs.Add(Object, FObjectRef{Ret, Wrapper});
 
         FUnLuaDelegates::OnObjectBinded.Broadcast(Object); // 'INSTANCE' is on the top of stack now
 
@@ -165,51 +173,50 @@ namespace UnLua
     bool FObjectRegistry::IsBound(const UObject* Object) const
     {
         const auto Exists = ObjectRefs.Find(Object);
-        return Exists && *Exists != LUA_NOREF;
+        return Exists && Exists->LuaRef != LUA_NOREF;
     }
 
     int FObjectRegistry::GetBoundRef(const UObject* Object) const
     {
         const auto Ref = ObjectRefs.Find(Object);
         if (Ref)
-            return *Ref;
+            return Ref->LuaRef;
         return LUA_NOREF;
     }
 
     void FObjectRegistry::Unbind(UObject* Object)
     {
-        int32 Ref;
-        if (!ObjectRefs.RemoveAndCopyValue(Object, Ref))
+        FObjectRef Entry;
+        if (!ObjectRefs.RemoveAndCopyValue(Object, Entry))
             return;
 
         const auto L = Env->GetMainState();
         const auto Top = lua_gettop(L);
         RemoveFromObjectMapAndPushToStack(Object);
 
-        if (Ref == LUA_NOREF)
+        if (Entry.LuaRef == LUA_NOREF)
         {
             if (lua_isnil(L, -1))
             {
                 lua_pop(L, 1);
                 return;
             }
-            check(lua_isuserdata(L, -1));
-            bool bTwoLvlPtr;
-            void* Userdata = GetUserdataFast(L, -1, &bTwoLvlPtr);
-            check(bTwoLvlPtr)
-            *((void**)Userdata) = (void*)LowLevel::ReleasedPtr;
+            void* Userdata = lua_touserdata(L, -1);
+            if (Userdata && Userdata == Entry.Wrapper)
+                *static_cast<void**>(Userdata) = const_cast<UObject*>(LowLevel::ReleasedPtr);
             lua_settop(L, Top);
             return;
         }
 
         check(lua_istable(L, -1));
-        luaL_unref(L, LUA_REGISTRYINDEX, Ref);
+        luaL_unref(L, LUA_REGISTRYINDEX, Entry.LuaRef);
         FUnLuaDelegates::OnObjectUnbinded.Broadcast(Object); // object instance ('INSTANCE') is on the top of stack now
 
         lua_pushstring(L, "Object");
         lua_rawget(L, -2);
         void* Userdata = lua_touserdata(L, -1);
-        *((void**)Userdata) = (void*)LowLevel::ReleasedPtr;
+        if (Userdata && Userdata == Entry.Wrapper)
+            *static_cast<void**>(Userdata) = const_cast<UObject*>(LowLevel::ReleasedPtr);
 
         lua_settop(L, Top);
     }

@@ -174,7 +174,7 @@ namespace UnLua
                     Type = lua_rawget(L, Index);
                     if (Type == LUA_TUSERDATA)
                     {
-                        Userdata = lua_touserdata(L, -1); // get the raw UObject
+                        Userdata = GetUserdataFast(L, -1, &bTwoLvlPtr); // validate the instance slot too
                     }
                     else
                     {

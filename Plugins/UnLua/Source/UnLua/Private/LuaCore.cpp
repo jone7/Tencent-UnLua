@@ -14,6 +14,8 @@
 
 #include "CollisionHelper.h"
 #include "LuaCore.h"
+#include "UObject/WeakObjectPtr.h"
+#include <type_traits>
 #include "Binding.h"
 #include "LuaDynamicBinding.h"
 #include "UnLua.h"
@@ -87,6 +89,7 @@ void SetTableForClass(lua_State *L, const char *Name)
 #define BIT_VARIANT_TAG            (1 << 7)         // variant tag for userdata
 #define BIT_RELEASED_TAG            (1 << 6)        // this userdata was released and should not use anywhere
 #define BIT_TWOLEVEL_PTR        (1 << 5)            // two level pointer flag
+#define BIT_UOBJECT             (1 << 3)            // UObject slot with a captured UE identity
 #define BIT_SCRIPT_CONTAINER    (1 << 4)            // script container (TArray, TSet, TMap) flag
 
 #pragma  pack(push)
@@ -264,6 +267,37 @@ static void* NewUserdataWithDesc(lua_State* L, int Size, uint8 Tag, uint8 Paddin
     return Userdata;
 }
 
+// Preserve the existing pointer-to-pointer ABI. Only UObject wrappers carry an
+// identity. Never construct a weak pointer from the raw slot during collection.
+struct FUnLuaObjectSlot
+{
+    void* Address;
+    FWeakObjectPtr Identity;
+};
+
+static_assert(STRUCT_OFFSET(FUnLuaObjectSlot, Address) == 0, "UnLua expects a pointer at offset zero");
+static_assert(std::is_trivially_destructible<FUnLuaObjectSlot>::value, "Lua owns the slot storage");
+
+static FUnLuaObjectSlot* GetObjectSlot(Udata* U, const FUserdataDesc* Desc)
+{
+    if (!Desc || !(Desc->tag & BIT_UOBJECT) || (Desc->tag & BIT_RELEASED_TAG)
+        || GetUdataMemSize(U) != sizeof(FUnLuaObjectSlot) + sizeof(FUserdataDesc))
+        return nullptr;
+    return static_cast<FUnLuaObjectSlot*>(GetUdataMem(U));
+}
+
+UObject* GetLiveUObjectForGC(lua_State* L, int32 Index)
+{
+    if (lua_type(L, Index) != LUA_TUSERDATA)
+        return nullptr;
+    Udata* U = GetUdata(GetTValue(L, Index));
+    const auto* Slot = GetObjectSlot(U, GetUserdataDesc(U));
+    if (!Slot || UnLua::LowLevel::IsReleasedPtr(Slot->Address))
+        return nullptr;
+    UObject* Live = Slot->Identity.Get();
+    return Live == Slot->Address ? Live : nullptr;
+}
+
 void* NewUserdataWithTwoLvPtrTag(lua_State* L, int Size, void* Object)
 {
     void* Userdata = NewUserdataWithDesc(L, Size, (BIT_VARIANT_TAG | BIT_TWOLEVEL_PTR), 0);
@@ -335,6 +369,17 @@ void* GetUserdataFast(lua_State *L, int32 Index, bool *OutTwoLvlPtr)
             bTwoLvlPtr = (UserdataDesc->tag & BIT_TWOLEVEL_PTR) != 0;        // test if the userdata is a two level pointer
             if (UserdataDesc->tag & BIT_RELEASED_TAG)
                 Userdata = nullptr;
+            else if (UserdataDesc->tag & BIT_UOBJECT)
+            {
+                // Weak-value eviction may precede the UE delete notification.
+                // Detached wrappers must also fail closed on ordinary Lua reads.
+                if (auto* Slot = GetObjectSlot(U, UserdataDesc))
+                {
+                    if (!UnLua::LowLevel::IsReleasedPtr(Slot->Address) && Slot->Identity.Get(true) != Slot->Address)
+                        Slot->Address = const_cast<UObject*>(UnLua::LowLevel::ReleasedPtr);
+                    Userdata = &Slot->Address;
+                }
+            }
             else
                 Userdata = bTwoLvlPtr ? Buffer : Buffer + UserdataDesc->padding;    // add padding to userdata if it's not a two level pointer
         }
@@ -565,7 +610,9 @@ void PushObjectCore(lua_State *L, UObjectBaseUtility *Object)
 	UE_LOG(LogUnLua, Log, TEXT("%s : %p,%s,%s"), ANSI_TO_TCHAR(__FUNCTION__), Object,*Object->GetName(), *MetatableName);
 #endif
 
-    NewUserdataWithTwoLvPtrTag(L, sizeof(void*), Object);  // create a userdata and store the UObject address
+    const FWeakObjectPtr Identity(static_cast<UObject*>(Object));
+    void* Storage = NewUserdataWithDesc(L, sizeof(FUnLuaObjectSlot), BIT_VARIANT_TAG | BIT_TWOLEVEL_PTR | BIT_UOBJECT, 0);
+    new (Storage) FUnLuaObjectSlot{Object, Identity};
     bool bSuccess = TryToSetMetatable(L, TCHAR_TO_UTF8(*MetatableName), (UObject*)Object);
 	if (!bSuccess)
 	{

@@ -34,7 +34,7 @@ namespace UnLua
 
         void NotifyUObjectDeleted(UObject* Object);
 
-        void NotifyUObjectLuaGC(UObject* Object);
+        void NotifyUObjectLuaGC(UObject* Object, const void* Wrapper);
 
         template <typename T>
         void Push(lua_State* L, TSharedPtr<T> Ptr);
@@ -80,7 +80,13 @@ namespace UnLua
         void RemoveFromObjectMapAndPushToStack(UObject* Object);
 
         FLuaEnv* Env;
-        TMap<UObject*, int32> ObjectRefs;
+        struct FObjectRef
+        {
+            int32 LuaRef = LUA_NOREF;
+            // An identity token only. The Lua VM owns this storage.
+            const void* Wrapper = nullptr;
+        };
+        TMap<UObject*, FObjectRef> ObjectRefs;
     };
 
     template <typename T>

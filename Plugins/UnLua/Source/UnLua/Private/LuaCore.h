@@ -88,6 +88,7 @@ void PushStructArray(lua_State *L, FProperty *Property, void *Value, const char 
  * Push a UObject to Lua stack
  */
 void PushObjectCore(lua_State *L, UObjectBaseUtility *Object);
+UObject* GetLiveUObjectForGC(lua_State* L, int32 Index);
 
 /**
  * Get UObject and Lua function address for delegate
